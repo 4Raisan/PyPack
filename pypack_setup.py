@@ -4,7 +4,8 @@ Fix pip, update everything, search + install any PyPI lib.
 Only stdlib + tkinter. Win/Mac/Linux. Bare-PC boot via PyPack-Setup launchers.
 """
 import sys, os, subprocess, threading, platform, webbrowser, json, queue, tempfile, re, shutil
-import difflib, gzip, time
+import difflib, gzip, io, time, zlib
+import http.client
 from pathlib import Path
 import urllib.request as urlreq
 
@@ -15,6 +16,7 @@ _TARGET_INFO = None
 _RUN_LOCK = threading.RLock()
 OS = platform.system()  # Windows, Darwin, Linux
 _PIPVER = None  # cache: pip version changes only after ensure_essentials
+_INSTALLED_CACHE = None
 _ACTIVE = None  # child process that cancel_current() can kill
 _ACTIVE_LOCK = threading.Lock()
 _CANCEL = threading.Event()  # also stops multi-package loops between subprocesses
@@ -23,6 +25,24 @@ _VERSION = None
 _INDEX_NAMES = None
 _POPULAR = None
 _LOGGER = None
+
+
+def app_dir():
+    """Directory beside the executable (frozen) or script (source)."""
+    if FROZEN:
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def is_portable():
+    """Portable mode keeps cache/logs next to the app instead of user AppData/home."""
+    env = os.environ.get("PYPACK_PORTABLE", "").strip().lower()
+    if env in ("1", "true", "yes"):
+        return True
+    if env in ("0", "false", "no"):
+        return False
+    base = app_dir()
+    return (base / "portable.txt").is_file() or (base / "portable").is_file()
 
 
 def resource_path(name):
@@ -44,7 +64,9 @@ def user_agent():
 
 
 def data_dir():
-    """Per-user application directory, for things that are not a disposable cache."""
+    """Per-user application directory, or adjacent PyPack-data in portable mode."""
+    if is_portable():
+        return app_dir() / "PyPack-data"
     if OS == "Windows":
         return Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "PyPack"
     if OS == "Darwin":
@@ -53,6 +75,8 @@ def data_dir():
 
 
 def cache_dir():
+    if is_portable():
+        return data_dir() / "cache"
     if OS == "Windows":
         return data_dir() / "cache"
     if OS == "Darwin":
@@ -156,8 +180,20 @@ def index_url():
     return (os.environ.get("PIP_INDEX_URL") or "https://pypi.org/simple/").rstrip("/") + "/"
 
 def has_net(timeout=6):
-    try:  # tiny read + close: avoids hanging on throttled simple index
-        r = urlreq.urlopen(index_url(), timeout=timeout)
+    url = index_url()
+    try:  # HEAD probe avoids downloading the multi-megabyte simple index body
+        req = urlreq.Request(url, method="HEAD", headers={"User-Agent": user_agent()})
+        r = urlreq.urlopen(req, timeout=timeout)
+        r.read(64)
+        r.close()
+        return True
+    except urlreq.HTTPError as err:
+        if err.code not in (405, 501):
+            return False
+    except Exception:
+        return False
+    try:  # fallback for mirrors rejecting HEAD
+        r = urlreq.urlopen(url, timeout=timeout)
         r.read(64)
         r.close()
         return True
@@ -216,6 +252,12 @@ def log_fn(msg, widget=None):
 def _w(widget, msg):
     widget.configure(state="normal")
     widget.insert("end", msg + "\n")
+    try:
+        lines = int(widget.index("end-1c").split(".")[0])
+        if lines > 2000:
+            widget.delete("1.0", "501.0")
+    except Exception:
+        pass
     widget.see("end")
     widget.configure(state="disabled")
 
@@ -290,7 +332,112 @@ def ensure_essentials(log=log_fn, progress=None):
         say("!! essentials update failed.")
         return False
     say(f"Ready. pip {pip_ver(refresh=True)}")
+    global _INSTALLED_CACHE
+    _INSTALLED_CACHE = None
     return True
+
+class _FlatIndex:
+    """Compact UTF-8 byte buffer holding newline-delimited PyPI project names.
+
+    Avoids allocating ~955k Python str objects (~60 MB) and separate offset/bucket
+    structures (~12 MB) while scanning at C speed with bytes.find().
+    """
+    __slots__ = ("raw", "low", "_ascii_aligned")
+
+    def __init__(self, raw):
+        if raw and raw != b"\n\n":
+            if b"\r" in raw:
+                raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            stripped = raw.strip(b"\n")
+            if stripped:
+                self.raw = b"\n" + stripped + b"\n"
+                self.low = self.raw.lower()
+                self._ascii_aligned = len(self.raw) == len(self.low)
+                return
+        self.raw = b""
+        self.low = b""
+        self._ascii_aligned = True
+
+    @classmethod
+    def from_names(cls, names):
+        encoded = [n.strip().encode("utf-8") for n in names if n and n.strip()]
+        if not encoded:
+            return cls(b"")
+        return cls(b"\n" + b"\n".join(encoded) + b"\n")
+
+    def __bool__(self):
+        return len(self.raw) > 2
+
+    def __len__(self):
+        return (self.raw.count(b"\n") - 1) if self.raw else 0
+
+    def __iter__(self):
+        if not self.raw:
+            return
+        for item in self.raw[1:-1].split(b"\n"):
+            if item:
+                yield item.decode("utf-8")
+
+    def to_list(self):
+        return list(self)
+
+    def __eq__(self, other):
+        if isinstance(other, _FlatIndex):
+            return self.raw == other.raw
+        if isinstance(other, list):
+            return self.to_list() == other
+        return NotImplemented
+
+    def scan(self, query):
+        if not self.raw or not query or "\n" in query:
+            return [], [], []
+        if not self._ascii_aligned:
+            q = query.lower()
+            exact, starts, contains = [], [], []
+            for name in self:
+                low = name.lower()
+                if low == q:
+                    exact.append(name)
+                elif low.startswith(q):
+                    starts.append(name)
+                elif q in low:
+                    contains.append(name)
+            return exact, starts, contains
+        q = query.lower().encode("utf-8")
+        qlen = len(q)
+        raw, low = self.raw, self.low
+        exact, starts, contains = [], [], []
+        pos = low.find(q)
+        while pos != -1:
+            line_start = low.rfind(b"\n", 0, pos) + 1
+            line_end = low.find(b"\n", pos + qlen)
+            name = raw[line_start:line_end].decode("utf-8")
+            if pos != line_start:
+                contains.append(name)
+            elif pos + qlen == line_end:
+                exact.append(name)
+            else:
+                starts.append(name)
+            pos = low.find(q, line_end)
+        return exact, starts, contains
+
+    def prefix_bucket(self, prefix):
+        pref = (prefix or "")[:2].lower()
+        if not self.raw or not pref:
+            return []
+        if not self._ascii_aligned:
+            return [name for name in self if name[:2].lower() == pref]
+        needle = b"\n" + pref.encode("utf-8")
+        raw, low = self.raw, self.low
+        out = []
+        pos = low.find(needle)
+        while pos != -1:
+            start = pos + 1
+            end = low.find(b"\n", start)
+            out.append(raw[start:end].decode("utf-8"))
+            pos = low.find(needle, end)
+        return out
+
 
 def _read_lines(path, ttl):
     """Cached lines, or None. ttl=None accepts any age, for the offline fallback."""
@@ -304,15 +451,27 @@ def _read_lines(path, ttl):
         return None
 
 
-def _write_lines(path, lines):
-    """Atomic: a kill mid-write must not leave a truncated index that still looks valid."""
+def _read_flat_index(path, ttl):
+    """Read cached project names straight into a compact _FlatIndex."""
+    try:
+        if ttl is not None and time.time() - path.stat().st_mtime >= ttl:
+            return None
+        data = path.read_bytes()
+        index = _FlatIndex(data)
+        return index if index else None
+    except OSError:
+        return None
+
+
+def _write_bytes_atomic(path, data):
+    """Atomic binary write so an interrupted write never corrupts the cache."""
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent,
                                          prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
             temporary = Path(handle.name)
-            handle.write("\n".join(lines))
+            handle.write(data)
         temporary.replace(path)
     except OSError:
         if temporary is not None:
@@ -322,35 +481,163 @@ def _write_lines(path, lines):
                 pass
 
 
-def _fetch_index_names():
-    request = urlreq.Request("https://pypi.org/simple/", headers={
+def _write_lines(path, lines):
+    """Atomic: a kill mid-write must not leave a truncated index that still looks valid."""
+    _write_bytes_atomic(path, "\n".join(lines).encode("utf-8"))
+
+
+_NAME_RE = re.compile(rb'"name"\s*:\s*"([^"\\]+)"')
+_ESCAPED_NAME_RE = re.compile(rb'"name"\s*:\s*"[^"\\]*\\')
+_LAST_INDEX_ETAG = None
+
+
+def _iter_response_chunks(response, chunk_size=65536):
+    """Yield byte chunks from real HTTP/IO streams, or a single read() from mocks."""
+    if isinstance(response, (io.IOBase, http.client.HTTPResponse)):
+        while True:
+            chunk = response.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    else:
+        data = response.read()
+        if data:
+            yield data
+
+
+def _fetch_index_names(etag=None):
+    """Stream PyPI's Simple JSON index into a compact _FlatIndex (~18 MB peak RAM)."""
+    global _LAST_INDEX_ETAG
+    headers = {
         "User-Agent": user_agent(),
         "Accept": "application/vnd.pypi.simple.v1+json",
-        "Accept-Encoding": "gzip"})
-    with urlreq.urlopen(request, timeout=90) as response:
-        data = response.read()
-        encoding = response.headers.get("Content-Encoding", "")
-    if encoding.lower() == "gzip" or data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
-    return [project["name"] for project in json.loads(data)["projects"]]
+        "Accept-Encoding": "gzip",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    request = urlreq.Request("https://pypi.org/simple/", headers=headers)
+    try:
+        with urlreq.urlopen(request, timeout=90) as response:
+            _LAST_INDEX_ETAG = response.headers.get("ETag")
+            encoding = (response.headers.get("Content-Encoding") or "").lower()
+            is_gzip = encoding == "gzip"
+            decomp = None
+            first = True
+            carry = b""
+            saw_projects = False
+            escape_fallback = False
+            raw_chunks = []
+            out = bytearray()
+
+            for raw_chunk in _iter_response_chunks(response):
+                if first:
+                    first = False
+                    if is_gzip or raw_chunk[:2] == b"\x1f\x8b":
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                chunk = decomp.decompress(raw_chunk) if decomp is not None else raw_chunk
+                if not chunk:
+                    continue
+                if escape_fallback:
+                    raw_chunks.append(chunk)
+                    continue
+                buf = carry + chunk
+                if not saw_projects:
+                    marker = buf.find(b'"projects"')
+                    if marker == -1:
+                        carry = buf[-32:]
+                        if len(raw_chunks) < 64:
+                            raw_chunks.append(chunk)
+                        continue
+                    saw_projects = True
+                    buf = buf[marker:]
+                if _ESCAPED_NAME_RE.search(buf):
+                    escape_fallback = True
+                    raw_chunks.append(buf)
+                    continue
+                last_end = 0
+                for match in _NAME_RE.finditer(buf):
+                    if out:
+                        out.append(10)  # '\n'
+                    out.extend(match.group(1))
+                    last_end = match.end()
+                if last_end:
+                    carry = buf[last_end:]
+                else:
+                    carry = buf[-512:]
+                if len(raw_chunks) < 4:
+                    raw_chunks.append(chunk)
+
+            if decomp is not None:
+                tail = decomp.flush()
+                if tail:
+                    if escape_fallback:
+                        raw_chunks.append(tail)
+                    else:
+                        buf = carry + tail
+                        for match in _NAME_RE.finditer(buf):
+                            if out:
+                                out.append(10)
+                            out.extend(match.group(1))
+
+            if escape_fallback:
+                full = b"".join(raw_chunks)
+                return _FlatIndex.from_names([p["name"] for p in json.loads(full)["projects"]])
+            if not out and carry:
+                for match in _NAME_RE.finditer(carry):
+                    if out:
+                        out.append(10)
+                    out.extend(match.group(1))
+            if not out and raw_chunks:
+                full = b"".join(raw_chunks)
+                return _FlatIndex.from_names([p["name"] for p in json.loads(full)["projects"]])
+            return _FlatIndex(bytes(out))
+    except urlreq.HTTPError as err:
+        if err.code == 304 and etag:
+            return None
+        raise
 
 
 def _pypi_names():
-    """All PyPI project names (~926k), loaded once per process and cached on disk."""
+    """All PyPI project names (~955k), loaded once per process as a compact byte buffer."""
     global _INDEX_NAMES
     if _INDEX_NAMES is not None:
         return _INDEX_NAMES
     path = cache_dir() / "pypi-index.txt"
+    etag_path = cache_dir() / "pypi-index.etag"
     legacy = legacy_cache(".pypack_pypi_index.txt")
     # A fresh pre-0.1.2 cache is still fresh: upgrading must not re-download 14 MB.
-    names = _read_lines(path, _INDEX_TTL) or _read_lines(legacy, _INDEX_TTL)
+    names = _read_flat_index(path, _INDEX_TTL) or _read_flat_index(legacy, _INDEX_TTL)
     if names is None:
+        etag = None
+        if path.is_file() and etag_path.is_file():
+            try:
+                etag = etag_path.read_text(encoding="utf-8").strip() or None
+            except OSError:
+                etag = None
         try:
-            names = _fetch_index_names()
-            _write_lines(path, names)
+            fetched = _fetch_index_names(etag=etag) if etag else _fetch_index_names()
+            if fetched is None and path.is_file():
+                # 304 Not Modified: refresh cache timestamp and reuse local file.
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
+                names = _read_flat_index(path, None)
+            elif isinstance(fetched, _FlatIndex):
+                names = fetched
+                if names:
+                    _write_bytes_atomic(path, names.raw[1:-1])
+                    if _LAST_INDEX_ETAG:
+                        _write_bytes_atomic(etag_path, _LAST_INDEX_ETAG.encode("utf-8"))
+            else:
+                names = fetched
+                if names:
+                    _write_lines(path, names)
+                    if _LAST_INDEX_ETAG:
+                        _write_bytes_atomic(etag_path, _LAST_INDEX_ETAG.encode("utf-8"))
         except Exception:
             # A day-old index still answers searches; an empty result set does not.
-            names = _read_lines(path, None) or _read_lines(legacy, None)
+            names = _read_flat_index(path, None) or _read_flat_index(legacy, None)
     if names:
         _INDEX_NAMES = names
     return names
@@ -369,9 +656,13 @@ def _pypi_popularity():
         try:
             request = urlreq.Request(
                 "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json",
-                headers={"User-Agent": user_agent()})
+                headers={"User-Agent": user_agent(), "Accept-Encoding": "gzip"})
             with urlreq.urlopen(request, timeout=60) as response:
-                data = json.load(response)
+                raw = response.read()
+                encoding = (response.headers.get("Content-Encoding") or "").lower()
+            if encoding == "gzip" or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            data = json.loads(raw)
             lines = [f"{row['project']}\t{int(row['download_count'])}"
                      if row.get("download_count") is not None else row["project"]
                      for row in data.get("rows", [])]
@@ -422,42 +713,15 @@ _OFFSETS = None
 
 
 def _scan_index(query, names):
-    """Exact / prefix / substring tiers in one C-level pass over a joined haystack.
-
-    Scanning 926k names in Python costs ~400ms per search; this keeps it near 1ms.
-    """
+    """Exact / prefix / substring tiers in one C-level pass over a flat byte buffer."""
     global _SCAN_SOURCE, _HAYSTACK, _OFFSETS
+    if isinstance(names, _FlatIndex):
+        return names.scan(query)
     if _SCAN_SOURCE is not names:
-        from array import array
-        offsets = array("i")
-        position = 1
-        lowered = []
-        for name in names:
-            offsets.append(position)
-            low = name.lower()
-            lowered.append(low)
-            position += len(low) + 1
-        _HAYSTACK = "\n" + "\n".join(lowered) + "\n"
-        _OFFSETS = offsets
+        _HAYSTACK = _FlatIndex.from_names(names)
+        _OFFSETS = None
         _SCAN_SOURCE = names
-    import bisect
-    exact, starts, contains = [], [], []
-    seen = set()
-    position = _HAYSTACK.find(query)
-    while position != -1:
-        line_start = _HAYSTACK.rfind("\n", 0, position) + 1
-        index = bisect.bisect_left(_OFFSETS, line_start)
-        if index not in seen:  # first occurrence classifies the name, as an elif chain would
-            seen.add(index)
-            name = names[index]
-            if position != line_start:
-                contains.append(name)
-            elif _HAYSTACK[position + len(query)] == "\n":
-                exact.append(name)
-            else:
-                starts.append(name)
-        position = _HAYSTACK.find(query, position + 1)
-    return exact, starts, contains
+    return _HAYSTACK.scan(query)
 
 
 _BUCKET_SOURCE = None
@@ -465,7 +729,7 @@ _BUCKETS = None
 
 
 def _buckets(names):
-    """First-two-character buckets so fuzzy matching scans thousands, not 926k."""
+    """First-two-character buckets so fuzzy matching scans thousands, not 955k."""
     global _BUCKET_SOURCE, _BUCKETS
     if _BUCKET_SOURCE is not names:
         buckets = {}
@@ -505,10 +769,10 @@ def search_pypi(name, limit=20):
             # Fuzzy is a rescue for when nothing well-downloaded matched by name.
             if not any(normalize(n) in rank for n in exact + starts):
                 fuzzy = _fuzzy(query, list(popular), limit)
-                # Only scan the whole index when nothing else matched at all;
-                # bucketing 926k names is a one-off cost worth paying for a suggestion.
+                # Only scan the whole index when nothing else matched at all.
                 if not fuzzy and not (exact or starts or contains):
-                    fuzzy = _fuzzy(query, _buckets(names).get(query[:2], []), limit)
+                    bucket = names.prefix_bucket(query[:2]) if isinstance(names, _FlatIndex) else _buckets(names).get(query[:2], [])
+                    fuzzy = _fuzzy(query, bucket, limit)
             # (in top-download list, not in it) per tier: exact, prefix, fuzzy, substring.
             # An exact name keeps privilege over prefix and substring hits, but a widely
             # downloaded close spelling beats an obscure exact namesake — that is what
@@ -552,9 +816,28 @@ def search_pypi(name, limit=20):
         pass
     return cands or []
 
+_DIST_PROBE = (
+    "import importlib.metadata as md, json\n"
+    "seen=set()\n"
+    "for d in sorted(md.distributions(), key=lambda x: (x.metadata.get('Name') or '').lower()):\n"
+    " n=(d.metadata.get('Name') or '').strip()\n"
+    " if not n or n.lower() in seen: continue\n"
+    " try:\n"
+    "  du=d.read_text('direct_url.json')\n"
+    "  if du:\n"
+    "   info=json.loads(du)\n"
+    "   if info.get('dir_info',{}).get('editable') or info.get('url'): continue\n"
+    " except Exception: pass\n"
+    " seen.add(n.lower()); print(f'{n}=={d.version}')\n"
+)
+
 def installed_packages():
-    """(name, version) pairs for everything installed, from one pip call."""
-    ok, out = run(pip_cmd("list", "--format=freeze"), timeout=60)
+    """(name, version) pairs for everything installed, via fast stdlib metadata probe."""
+    if not PYS:
+        raise RuntimeError("Choose a Python interpreter first.")
+    ok, out = run([PYS, "-c", _DIST_PROBE], timeout=30)
+    if not ok:
+        ok, out = run(pip_cmd("list", "--format=freeze"), timeout=60)
     if not ok:
         return []
     pairs = []
@@ -565,8 +848,14 @@ def installed_packages():
     return pairs
 
 def installed_set():
-    """Lowercase names of all installed packages (one pip call)."""
+    """Lowercase names of all installed packages."""
     return {name.lower() for name, _ in installed_packages()}
+
+def _cached_installed_set():
+    global _INSTALLED_CACHE
+    if _INSTALLED_CACHE is None:
+        _INSTALLED_CACHE = installed_set()
+    return _INSTALLED_CACHE
 
 def installed_ver(pkg):
     ok, out = run(pip_cmd("show", pkg), timeout=30)
@@ -577,11 +866,39 @@ def installed_ver(pkg):
             return line.split(":", 1)[1].strip()
     return "?"
 
+def _batch_installed_vers(pkgs):
+    """Look up versions for multiple packages in one Python call."""
+    if len(pkgs) <= 1 or not PYS:
+        return {p: installed_ver(p) for p in pkgs}
+    names = [re.split(r"[<>=!~;\[\s]", p, 1)[0] for p in pkgs]
+    probe = (
+        "import sys, json, importlib.metadata as md\n"
+        "res={}\n"
+        "for n in sys.argv[1:]:\n"
+        " try: res[n]=md.version(n)\n"
+        " except Exception: pass\n"
+        "print(json.dumps(res))\n"
+    )
+    ok, out = run([PYS, "-c", probe, *names], timeout=20)
+    versions = {}
+    if ok and out:
+        try:
+            resolved = json.loads(out.strip())
+            if isinstance(resolved, dict):
+                versions = {p: resolved.get(n) for p, n in zip(pkgs, names)}
+        except ValueError:
+            versions = {}
+    for p in pkgs:
+        if not versions.get(p):
+            versions[p] = installed_ver(p)
+    return versions
+
 PROTECTED = {"pip", "setuptools", "wheel"}
 
 def uninstall_pkgs(pkgs, log=log_fn, progress=None):
     """Remove packages. pip/setuptools/wheel are refused: removing them breaks
     the environment and PyPack's own repair path."""
+    global _INSTALLED_CACHE
     pkgs = [(p or "").strip() for p in (pkgs or [])]
     pkgs = [p for p in pkgs if p]
     if not pkgs:
@@ -607,12 +924,14 @@ def uninstall_pkgs(pkgs, log=log_fn, progress=None):
         log(out[-1500:] if len(out) > 1500 else out)
         log(f"!! uninstall failed for: {', '.join(pkgs)}")
         return False
+    _INSTALLED_CACHE = None
     for p in pkgs:
         log(f"Removed: {p}")
     check_dependencies(log)
     return True
 
 def install_pkgs(pkgs, log=log_fn, upgrade=True, progress=None):
+    global _INSTALLED_CACHE
     pkgs = [(p or "").strip() for p in (pkgs or [])]
     pkgs = [p for p in pkgs if p]
     if not pkgs:
@@ -635,13 +954,16 @@ def install_pkgs(pkgs, log=log_fn, upgrade=True, progress=None):
         log(out[-1500:] if len(out) > 1500 else out)
         log(f"!! install failed for: {', '.join(pkgs)} (name wrong? no net? no compiler?)")
         return False
+    _INSTALLED_CACHE = None
+    versions = _batch_installed_vers(pkgs)
     for p in pkgs:
-        log(f"Done: {p} {installed_ver(p) or ''}".strip())
+        log(f"Done: {p} {versions.get(p) or ''}".strip())
     check_dependencies(log)
     return True
 
 def update_all(log=log_fn, progress=None):
-    """Update essentials + all installed pkgs to latest on every run."""
+    """Update essentials + outdated installed pkgs to latest."""
+    global _INSTALLED_CACHE
     def say(m, p=None):
         log(m)
         if progress:
@@ -652,16 +974,31 @@ def update_all(log=log_fn, progress=None):
     say("Updating everything to latest...", "Updating everything")
     if not ensure_essentials(log, progress):
         return False
-    ok, out = run(pip_cmd("list", "--format=freeze"), timeout=60)
-    if not ok:
-        say("!! could not list packages.")
-        return False
-    pkgs = [l.split("==")[0] for l in out.splitlines() if "==" in l
-            and not l.lower().startswith(("pip==", "setuptools==", "wheel=="))]
-    if not pkgs:
-        say("Nothing else to update.")
-        return True
-    say(f"Found {len(pkgs)} packages. Updating one by one...", f"Updating {len(pkgs)} packages")
+    ok, out = run(pip_cmd("list", "--outdated", "--format=json"), timeout=60)
+    pkgs = None
+    if ok and out.lstrip().startswith("["):
+        try:
+            entries = json.loads(out)
+            pkgs = [item["name"] for item in entries
+                    if isinstance(item, dict) and item.get("name")
+                    and normalize(item["name"]) not in PROTECTED]
+            if not pkgs:
+                say("All packages are already up to date.")
+                return True
+        except ValueError:
+            pkgs = None
+    if pkgs is None:
+        if not ok:
+            ok, out = run(pip_cmd("list", "--format=freeze"), timeout=60)
+        if not ok:
+            say("!! could not list packages.")
+            return False
+        pkgs = [l.split("==")[0] for l in out.splitlines() if "==" in l
+                and not l.lower().startswith(("pip==", "setuptools==", "wheel=="))]
+        if not pkgs:
+            say("Nothing else to update.")
+            return True
+    say(f"Found {len(pkgs)} packages to update...", f"Updating {len(pkgs)} packages")
     good, bad = 0, []
     for i, p in enumerate(pkgs, 1):
         if _CANCEL.is_set():
@@ -672,13 +1009,13 @@ def update_all(log=log_fn, progress=None):
                 progress(f"Updating {i}/{len(pkgs)}: {p}")
             except Exception:
                 pass
-        okp, outp = run(pip_cmd("install", "--upgrade", "-q", p,
-                                "--disable-pip-version-check"), timeout=600)
+        okp, outp = run(pip_cmd("install", "--upgrade", "-q", p), timeout=600)
         if okp:
             good += 1
         else:
             bad.append(p)
             say(f"Skipped {p}: {outp[-1500:]}")
+    _INSTALLED_CACHE = None
     say(f"Done: {good} updated" + (f", {len(bad)} skipped: {', '.join(bad)}" if bad else "."))
     check_dependencies(log)
     return not bad
@@ -691,8 +1028,22 @@ def open_python_download(log=log_fn):
     log(">> Win: winget install Python.Python.3.12 | Mac: brew install python | Linux: sudo apt install python3 python3-pip")
     webbrowser.open(url)
 
+def _enable_dpi_awareness():
+    if OS != "Windows":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 def launch_gui(auto_update=False):
     """Optional compact package browser with an always-visible activity terminal."""
+    _enable_dpi_awareness()
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
     from tkinter import font as tkfont
@@ -821,7 +1172,7 @@ def launch_gui(auto_update=False):
     status_label = ttk.Label(root, textvariable=status, style="Sub.TLabel", padding=(14, 5, 14, 8), wraplength=600)
     status_label.grid(row=5, column=0, sticky="ew")
 
-    state = {"busy": False, "closed": False, "search": 0, "poll": None, "mode": "search"}
+    state = {"busy": False, "closed": False, "search": 0, "poll": None, "poll_ms": 30, "mode": "search"}
     callbacks = queue.Queue()
     def schedule(fn):
         if not state["closed"]:
@@ -832,18 +1183,24 @@ def launch_gui(auto_update=False):
         _file_log(message)
         schedule(lambda: _w(logbox, message))
     def poll():
+        ran = False
         for _ in range(100):
             try:
                 fn = callbacks.get_nowait()
             except queue.Empty:
                 break
+            ran = True
             try:
                 fn()
             except Exception as error:
                 # One failed callback must not stop every future GUI update.
                 log(f"!! Interface error: {error}")
         if not state["closed"]:
-            state["poll"] = root.after(30, poll)
+            if ran or state["busy"]:
+                state["poll_ms"] = 30
+            else:
+                state["poll_ms"] = min(250, state["poll_ms"] + 50)
+            state["poll"] = root.after(state["poll_ms"], poll)
     checked = set()
     def resize(event):
         if event.widget is root:
@@ -896,6 +1253,11 @@ def launch_gui(auto_update=False):
     tree.bind("<space>", toggle_package)
     def busy(value, message=""):
         state["busy"] = value
+        if value and not state["closed"] and state["poll_ms"] > 30:
+            state["poll_ms"] = 30
+            if state["poll"] is not None:
+                root.after_cancel(state["poll"])
+                state["poll"] = root.after(30, poll)
         for widget in controls:
             widget.configure(state="disabled" if value else "normal")
         stop_button.configure(state="normal" if value else "disabled")
@@ -1020,14 +1382,16 @@ def launch_gui(auto_update=False):
             schedule(lambda: fill(names, error))
             if names:
                 try:
-                    installed = installed_set()
+                    installed = _cached_installed_set()
                     schedule(lambda: annotate(names, installed))
                 except Exception as exc:
                     log(f"Could not check installed packages: {exc}")
         threading.Thread(target=worker, daemon=True).start()
     def show_installed():
+        global _INSTALLED_CACHE
         if state["busy"]:
             return
+        _INSTALLED_CACHE = None
         state["search"] += 1  # invalidate any in-flight search fill
         token = state["search"]
         busy(True, "Listing installed packages…")
@@ -1120,6 +1484,8 @@ def launch_gui(auto_update=False):
     state["poll"] = root.after(30, poll)
     log(f"{APP} ready. Python {py_ver()}.")
     log(f"Package target: {PYS}")
+    if is_portable():
+        log(f"Portable mode: {data_dir()}")
     threading.Thread(target=refresh_info, daemon=True).start()
     if auto_update:
         start("Updating packages…", update_all, "Packages updated.")
@@ -1159,17 +1525,19 @@ def create_venv(directory, log=log_fn, progress=None):
 
 def select_python(path):
     """Validate a real interpreter and cache its environment, never this EXE."""
-    global PYS, _TARGET_INFO, _PIPVER
+    global PYS, _TARGET_INFO, _PIPVER, _INSTALLED_CACHE
     if not path or (FROZEN and os.path.normcase(os.path.abspath(path)) == os.path.normcase(sys.executable)):
         return False
     # os.access only. A real create-and-delete probe can block indefinitely on
     # security software that hooks writes to site-packages, which would make
     # interpreter discovery time out and reject every Python on the machine.
     probe = (
-        "import sys,os,json,platform,sysconfig\n"
+        "import sys,os,json,platform,sysconfig,importlib.metadata as md\n"
         "site=sysconfig.get_path('purelib')\n"
+        "try:\n pver=md.version('pip')\n"
+        "except Exception:\n pver=None\n"
         "print(json.dumps({'path':sys.executable,'version':platform.python_version(),"
-        "'supported':sys.version_info >= (3,10),"
+        "'supported':sys.version_info >= (3,10),'pip':pver,"
         "'managed':sys.prefix == sys.base_prefix and "
         "os.path.isfile(os.path.join(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED')),"
         "'writable':not os.path.isdir(site) or os.access(site,os.W_OK)}))\n")
@@ -1180,7 +1548,7 @@ def select_python(path):
         info = json.loads(output.strip())
         if not info["supported"]:
             return False
-        PYS, _TARGET_INFO, _PIPVER = info["path"], info, None
+        PYS, _TARGET_INFO, _PIPVER, _INSTALLED_CACHE = info["path"], info, info.get("pip"), None
         return True
     except (ValueError, KeyError):
         return False
@@ -1208,6 +1576,8 @@ def discover_python():
             if ok:
                 candidates.append(output.strip())
     candidates.extend(shutil.which(name) for name in ("python3", "python"))
+    if OS == "Darwin":
+        candidates.extend(("/opt/homebrew/bin/python3", "/usr/local/bin/python3"))
     for candidate in dict.fromkeys(candidates):
         if candidate and select_python(candidate):
             return True
@@ -1220,6 +1590,7 @@ def prepare_python(gui):
     if not gui:
         print("No Python 3.10+ found. Set PYPACK_PYTHON to a real interpreter path.")
         return False
+    _enable_dpi_awareness()
     import tkinter as tk
     from tkinter import filedialog, messagebox
     dialog = tk.Tk()
@@ -1281,6 +1652,8 @@ def main(argv):
                               icon_size=[image.width(), image.height()],
                               tcl=test_root.tk.call("info", "patchlevel"),
                               writable=_TARGET_INFO.get("writable", True),
+                              portable=is_portable(),
+                              data_dir=str(data_dir()),
                               self_recursion=os.path.normcase(PYS) == os.path.normcase(sys.executable))
                 report["ok"] = report["pip"] != "missing" and not (FROZEN and report["self_recursion"])
             finally:
