@@ -26,13 +26,14 @@ but it means you should only install packages you trust.
 
 ## Verifying a download
 
-The Windows executable is **unsigned**, so Windows SmartScreen may warn about it.
+The Windows executables and installers are **unsigned**, so Windows SmartScreen may warn about them.
 Every release asset is covered by `SHA256SUMS.txt` and by a GitHub build-provenance
 attestation, which proves the file was produced by this repository's release workflow:
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-gh attestation verify PyPack.exe --repo 4Raisan/PyPack
+gh attestation verify PyPack-0.3.0-win64-portable.exe --repo 4Raisan/PyPack
+gh attestation verify PyPack-0.3.0-win64-setup.exe --repo 4Raisan/PyPack
 ```
 
 The Windows Python-install helper verifies the Authenticode signature of the official
