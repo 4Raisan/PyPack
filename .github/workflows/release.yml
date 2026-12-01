@@ -22,39 +22,73 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-build.txt
       - run: python -m pip install -r requirements-build.txt
-      - run: python -m unittest discover -s tests -v
-      - run: python scripts/build_release.py --windows
-      - name: Check packaged interpreter, icon and Tcl/Tk
+      - name: Ensure Inno Setup 6 is available
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup -y --no-progress
+          }
+      - run: python -m unittest discover -s tests -v
+      - run: python scripts/build_release.py --windows --flat-dir build/gh-release
+      - name: Check packaged portable EXE, portable ZIP, icon, and Tcl/Tk
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
           $env:PYPACK_PYTHON = (Get-Command python).Source
-          $process = Start-Process -FilePath (Join-Path $PWD 'dist/PyPack.exe') -ArgumentList '--self-test', 'build/runtime-check.json' -WindowStyle Hidden -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw 'Packaged runtime check failed' }
-          $report = Get-Content build/runtime-check.json -Raw | ConvertFrom-Json
-          if (-not $report.ok -or -not $report.frozen -or $report.self_recursion) { throw 'Invalid packaged runtime report' }
-          Get-Content build/runtime-check.json
+
+          $portableExe = Join-Path $PWD "Release/Portable/Windows/PyPack-$version-win64-portable.exe"
+          $p1 = Start-Process -FilePath $portableExe -ArgumentList '--self-test', 'build/runtime-check-onefile.json' -WindowStyle Hidden -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw 'Portable onefile runtime check failed' }
+          $r1 = Get-Content build/runtime-check-onefile.json -Raw | ConvertFrom-Json
+          if (-not $r1.ok -or -not $r1.frozen -or $r1.self_recursion -or ($r1.icon_size -join 'x') -ne '256x256') {
+            throw 'Invalid portable onefile runtime report'
+          }
+
+          $zipPath = Join-Path $PWD "Release/Portable/Windows/PyPack-$version-win64-portable.zip"
+          $zipExtract = Join-Path $PWD 'build/portable-zip-check'
+          if (Test-Path $zipExtract) { Remove-Item $zipExtract -Recurse -Force }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $zipExtract -Force
+          $zipExe = Join-Path $zipExtract "PyPack-$version-win64-portable/PyPack.exe"
+          $p2 = Start-Process -FilePath $zipExe -ArgumentList '--self-test', 'build/runtime-check-onedir.json' -WindowStyle Hidden -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw 'Portable ZIP runtime check failed' }
+          $r2 = Get-Content build/runtime-check-onedir.json -Raw | ConvertFrom-Json
+          if (-not $r2.ok -or -not $r2.frozen -or -not $r2.portable -or $r2.self_recursion) {
+            throw 'Invalid portable ZIP runtime report'
+          }
+          Get-Content build/runtime-check-onefile.json
+          Get-Content build/runtime-check-onedir.json
       - name: Attest build provenance for the unsigned downloads
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4
         with:
           subject-path: |
-            dist/PyPack.exe
-            dist/PyPack.sh
-            dist/PyPack.command
-            dist/PyPack-*-source.zip
+            build/gh-release/PyPack-*-win64-portable.exe
+            build/gh-release/PyPack-*-win64-portable.zip
+            build/gh-release/PyPack-*-win64-setup.exe
+            build/gh-release/Install-PyPack.ps1
+            build/gh-release/PyPack.sh
+            build/gh-release/PyPack-*-linux-portable.tar.gz
+            build/gh-release/PyPack-*-linux-setup.sh
+            build/gh-release/PyPack.command
+            build/gh-release/PyPack-*-macos-portable.zip
+            build/gh-release/PyPack-*-macos-setup.sh
+            build/gh-release/PyPack-*-source.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: pypack-downloads
-          path: |
-            dist/PyPack.exe
-            dist/PyPack.sh
-            dist/PyPack.command
-            dist/PyPack-*-source.zip
-            dist/SHA256SUMS.txt
+          path: build/gh-release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: pypack-release-tree
+          path: Release/**
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: pypack-runtime-check
-          path: build/runtime-check.json
+          path: |
+            build/runtime-check-onefile.json
+            build/runtime-check-onedir.json
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -69,16 +103,24 @@ jobs:
         with:
           name: pypack-downloads
           path: dist
-      - name: Check Unix launchers and checksums
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: pypack-release-tree
+          path: Release
+      - name: Check Unix launchers, setup scripts, and checksums
         shell: bash
         run: |
           (cd dist && sha256sum --check SHA256SUMS.txt)
+          (cd Release && sha256sum --check SHA256SUMS.txt)
           for launcher in dist/PyPack.sh dist/PyPack.command; do
             sh -n "$launcher"
             status=0
             sh "$launcher" invalid-command > /tmp/pypack-cli-check.txt 2>&1 || status=$?
             test "$status" -eq 2
             grep -q 'Usage: pypack_setup.py' /tmp/pypack-cli-check.txt
+          done
+          for setup in dist/PyPack-*-linux-setup.sh dist/PyPack-*-macos-setup.sh; do
+            sh -n "$setup"
           done
       - name: Create a new draft release
         env:

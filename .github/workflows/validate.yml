@@ -38,13 +38,23 @@ jobs:
           else
             python -m unittest discover -s tests -v
           fi
-      - name: Build source and Unix launchers
+      - name: Build Release portable, setup, and source artifacts
         run: python scripts/build_release.py
-      - name: Parse Windows bootstrap
+      - name: Verify Unix launchers and setup scripts
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          sh -n Release/Portable/Linux/PyPack.sh
+          sh -n Release/Portable/macOS/PyPack.command
+          sh -n Release/Setup/Linux/PyPack-*-linux-setup.sh
+          sh -n Release/Setup/macOS/PyPack-*-macos-setup.sh
+      - name: Parse Windows PowerShell scripts
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tokens = $null
-          $parseErrors = $null
-          $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'pypack-bootstrap.ps1'), [ref]$tokens, [ref]$parseErrors)
-          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          foreach ($file in @('pypack-bootstrap.ps1', 'scripts/installer/Install-PyPack.ps1')) {
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
