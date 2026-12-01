@@ -9,7 +9,18 @@ if [ ! -f "$SCRIPT" ]; then
 fi
 find_python() {
     PY=""
-    for candidate in python3 python; do
+    _candidates=""
+    if [ -n "${PYPACK_PYTHON:-}" ]; then
+        _candidates="$PYPACK_PYTHON"
+    fi
+    if [ -n "${VIRTUAL_ENV:-}" ]; then
+        _candidates="$_candidates $VIRTUAL_ENV/bin/python"
+    fi
+    _candidates="$_candidates python3 python"
+    if [ "$(uname)" = "Darwin" ]; then
+        _candidates="$_candidates /opt/homebrew/bin/python3 /usr/local/bin/python3"
+    fi
+    for candidate in $_candidates; do
         if command -v "$candidate" >/dev/null 2>&1 &&
            "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
             PY="$candidate"
