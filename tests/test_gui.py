@@ -78,6 +78,7 @@ class GuiTests(unittest.TestCase, metaclass=_IsolatedOnMacos):
             ("_TARGET_INFO", {"version": "3.12.0", "managed": False, "writable": True}),
             ("_CANCEL", self.cancel),
             ("_POPULAR", None),
+            ("_INSTALLED_CACHE", None),
             ("_RANK_SOURCE", None),
             ("_RANK", None),
         ):
@@ -412,6 +413,14 @@ class GuiTests(unittest.TestCase, metaclass=_IsolatedOnMacos):
             self.buttons["New venv"].invoke()
         self.window.update()
         create.assert_not_called()
+
+    def test_log_widget_trims_excess_lines(self):
+        self.build()
+        logbox = next(w for w in descendants(self.window) if isinstance(w, tk.Text))
+        for i in range(2005):
+            app._w(logbox, f"line {i}")
+        line_count = int(logbox.index("end-1c").split(".")[0])
+        self.assertLessEqual(line_count, 1600)
 
 
 if __name__ == "__main__":
