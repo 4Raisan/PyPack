@@ -1,11 +1,11 @@
-"""Verify generated payloads and real Unix argument/exit-code forwarding."""
+"""Verify Release/ portables, setups, payloads, and POSIX argument/exit forwarding."""
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -33,7 +33,7 @@ class ReleaseTests(unittest.TestCase):
             prefix = f"PyPack-{version}-source/"
             self.assertEqual(archive.read(prefix + "pypack_setup.py"), (ROOT / "pypack_setup.py").read_bytes())
             self.assertFalse(any(name.startswith(prefix + folder) for name in names
-                                 for folder in ("releases/", "dist/", "build/", ".git/")))
+                                 for folder in ("Release/", "releases/", "dist/", "build/", ".git/")))
 
     def test_extracted_source_rebuilds_without_git_metadata(self):
         build.build_source(self.output, allow_dirty=True)
@@ -59,7 +59,7 @@ class ReleaseTests(unittest.TestCase):
     def test_source_manifest_cannot_read_outside_the_project(self):
         fixture = self.root / "source"
         fixture.mkdir()
-        (fixture / "VERSION").write_text("0.1.1")
+        (fixture / "VERSION").write_text("0.3.0")
         (fixture / "SOURCE_FILES.json").write_text(json.dumps(["../private.txt"]))
         (self.root / "private.txt").write_text("private")
         with patch.object(build, "ROOT", fixture), self.assertRaisesRegex(ValueError, "escapes"):
@@ -68,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
     def _git_fixture(self):
         fixture = self.root / "repo"
         fixture.mkdir()
-        (fixture / "VERSION").write_text("0.1.1")
+        (fixture / "VERSION").write_text("0.3.0")
         (fixture / "LICENSE").write_text("MIT")
         (fixture / ".git").mkdir()
         return fixture
@@ -98,20 +98,62 @@ class ReleaseTests(unittest.TestCase):
         names = [p.name for p in self.output.glob("PyPack-*-source.zip")]
         self.assertEqual(names, [f"PyPack-{version}-source.zip"])
 
-    def test_checksums_use_lf_so_the_linux_publish_job_can_verify_them(self):
-        (self.output / "PyPack.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    def test_checksums_use_lf_and_relative_posix_paths(self):
+        nested = self.output / "Portable" / "Linux"
+        nested.mkdir(parents=True)
+        (nested / "PyPack.sh").write_bytes(b"#!/bin/sh\necho hi\n")
         build.write_checksums(self.output)
         data = (self.output / "SHA256SUMS.txt").read_bytes()
         self.assertNotIn(b"\r", data, "a trailing CR becomes part of the filename on Linux")
         self.assertTrue(data.endswith(b"\n"))
-        self.assertIn(b"  PyPack.sh\n", data)
+        self.assertIn(b"  Portable/Linux/PyPack.sh\n", data)
 
-    def test_generated_launcher_guards_the_gui_but_not_the_cli(self):
+    def test_generated_launcher_is_single_process_and_guards_gui(self):
         build.build_unix(self.output)
         text = (self.output / "PyPack.sh").read_text()
         self.assertIn("require_tk() {", text)
         self.assertIn('require_tk "${1:-}" || exit 1', text)
-        self.assertIn("python3-tk", text)
+        self.assertIn("runpy.run_path", text)
+        self.assertNotIn("subprocess.call", text)
+
+    def test_portable_and_setup_packages_are_structured_completely(self):
+        version = (ROOT / "VERSION").read_text().strip()
+        rel = self.root / "Release"
+        flat = self.root / "flat"
+        build.build_unix(rel / "Portable" / "Linux", rel / "Portable" / "macOS")
+        build.build_linux_portable(rel / "Portable" / "Linux")
+        build.build_macos_portable(rel / "Portable" / "macOS")
+        build.build_linux_setup(rel / "Setup" / "Linux")
+        build.build_macos_setup(rel / "Setup" / "macOS")
+        build.copy_windows_setup_script(rel / "Setup" / "Windows")
+        build.build_source(rel / "Source", allow_dirty=True)
+        build.write_checksums(rel)
+        build.stage_flat(rel, flat)
+
+        with tarfile.open(rel / "Portable" / "Linux" / f"PyPack-{version}-linux-portable.tar.gz", "r:gz") as tf:
+            names = tf.getnames()
+            self.assertIn(f"PyPack-{version}-linux-portable/portable.txt", names)
+            self.assertIn(f"PyPack-{version}-linux-portable/pypack_setup.py", names)
+
+        with zipfile.ZipFile(rel / "Portable" / "macOS" / f"PyPack-{version}-macos-portable.zip") as zf:
+            names = zf.namelist()
+            self.assertIn("PyPack.app/Contents/Info.plist", names)
+            self.assertIn("PyPack.app/Contents/Resources/PyPack.icns", names)
+            self.assertIn("PyPack.app/Contents/MacOS/PyPack", names)
+            self.assertIn("PyPack.app/Contents/Resources/app/pypack_setup.py", names)
+
+        linux_setup = (rel / "Setup" / "Linux" / f"PyPack-{version}-linux-setup.sh").read_text(encoding="utf-8")
+        self.assertIn("--uninstall", linux_setup)
+        self.assertIn("pypack.desktop", linux_setup)
+
+        macos_setup = (rel / "Setup" / "macOS" / f"PyPack-{version}-macos-setup.sh").read_text(encoding="utf-8")
+        self.assertIn("--uninstall", macos_setup)
+        self.assertIn("$HOME/Applications", macos_setup)
+        self.assertIn("PyPack.app", macos_setup)
+
+        self.assertTrue((rel / "Setup" / "Windows" / "Install-PyPack.ps1").is_file())
+        flat_sums = (flat / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        self.assertIn(f"  PyPack-{version}-macos-portable.zip\n", flat_sums)
 
     @unittest.skipIf(os.name == "nt" or not shutil.which("sh"), "Requires a native POSIX shell")
     def test_launchers_preserve_arguments_exit_codes_and_cleanup(self):
