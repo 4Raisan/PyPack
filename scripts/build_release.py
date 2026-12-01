@@ -1,24 +1,108 @@
-"""Build self-contained launchers and a source ZIP from this checkout."""
+"""Build organized Release/ Portables, Setups, source ZIP, and checksums."""
 import argparse
 import base64
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+SPEC_FILE = ROOT / "scripts" / "pypack.spec"
+ISS_FILE = ROOT / "scripts" / "installer" / "pypack.iss"
+PS_INSTALLER = ROOT / "scripts" / "installer" / "Install-PyPack.ps1"
 
 
-def build_unix(output):
-    # Reuse the source launcher's interpreter discovery, then unpack into a
-    # private temporary directory. Python performs cleanup even on interruption.
+def _read_version():
+    return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+
+def _posix_discovery():
     source = (ROOT / "pypack-setup.sh").read_text(encoding="utf-8")
-    discovery = source[source.index("find_python() {"):source.index('if [ "$#" -eq 0 ]; then')]
+    return source[source.index("find_python() {"):source.index('if [ "$#" -eq 0 ]; then')]
+
+
+def _clean_stale(directory, pattern, keep_name):
+    if not directory.is_dir():
+        return
+    for item in directory.glob(pattern):
+        if item.name != keep_name:
+            item.unlink()
+
+
+def _zip_add_bytes(archive, arcname, data, mode=0o644):
+    info = zipfile.ZipInfo(arcname, (1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = (0o100000 | mode) << 16
+    archive.writestr(info, data)
+
+
+def _tar_add_bytes(archive, arcname, data, mode=0o644):
+    info = tarfile.TarInfo(arcname)
+    info.size = len(data)
+    info.mtime = 315532800
+    info.mode = mode
+    archive.addfile(info, io.BytesIO(data))
+
+
+def _macos_info_plist(version):
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>PyPack</string>
+    <key>CFBundleExecutable</key><string>PyPack</string>
+    <key>CFBundleIconFile</key><string>PyPack.icns</string>
+    <key>CFBundleIdentifier</key><string>com.raisan.pypack</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>PyPack</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+""".encode("utf-8")
+
+
+def _macos_app_launcher():
+    discovery = _posix_discovery()
+    return (
+        "#!/bin/sh\n"
+        "# PyPack macOS app bundle entrypoint.\n"
+        "set -u\n"
+        'CONTENTS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1\n'
+        'APP_SCRIPT="$CONTENTS_DIR/Resources/app/pypack_setup.py"\n'
+        + discovery
+        + 'if ! find_python; then\n'
+        '    if command -v osascript >/dev/null 2>&1; then\n'
+        '        osascript -e \'display alert "PyPack" message "Python 3.10+ with tkinter is required. Install from python.org/downloads/macos/ or brew install python python-tk."\'\n'
+        '    else\n'
+        '        echo "[PyPack] Python 3.10+ not found." >&2\n'
+        '    fi\n'
+        '    exit 1\n'
+        'fi\n'
+        'if [ "$#" -eq 0 ]; then\n'
+        '    set -- --gui\n'
+        'fi\n'
+        'require_tk "$1" || exit 1\n'
+        'exec "$PY" "$APP_SCRIPT" "$@"\n'
+    ).encode("utf-8")
+
+
+def build_unix(output, macos_output=None):
+    """Build single-process standalone PyPack.sh and PyPack.command launchers."""
+    discovery = _posix_discovery()
     payloads = {name: base64.b64encode((ROOT / name).read_bytes()).decode("ascii")
                 for name in ("pypack_setup.py", "assets/pypack-icon.png", "LICENSE", "VERSION")}
-    unpack = '''import base64, os, pathlib, signal, subprocess, sys, tempfile
+    unpack = '''import base64, pathlib, runpy, signal, sys, tempfile
 
 def interrupted(signum, frame):
     raise SystemExit(128 + signum)
@@ -35,44 +119,322 @@ with tempfile.TemporaryDirectory(prefix="pypack-") as directory:
         unpack += '    target.parent.mkdir(parents=True, exist_ok=True)\n'
         unpack += f'    target.write_bytes(base64.b64decode({data!r}))\n'
     unpack += '''    args = sys.argv[1:] or ["--gui"]
+    entry = root / "pypack_setup.py"
+    sys.argv = [str(entry), *args]
+    sys.path.insert(0, str(root))
+    status = 0
     try:
-        status = subprocess.call([sys.executable, str(root / "pypack_setup.py"), *args])
-    except OSError as error:
-        print(f"[PyPack] Could not start: {error}", file=sys.stderr)
-        status = 1
-    sys.exit(status if status >= 0 else 128 - status)
+        runpy.run_path(str(entry), run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            status = 0
+        elif isinstance(code, int):
+            status = code
+        else:
+            print(code, file=sys.stderr)
+            status = 1
+    sys.exit(status)
 '''
-    script = '#!/bin/sh\n# PyPack standalone launcher; generated by scripts/build_release.py.\nset -u\n'
+    script = '#!/bin/sh\n# PyPack standalone single-process launcher; generated by scripts/build_release.py.\nset -u\n'
     script += discovery + 'require_tk "${1:-}" || exit 1\n'
     script += 'exec "$PY" - "$@" <<\'PYPACK_ASSETS\'\n' + unpack + 'PYPACK_ASSETS\n'
-    for name in ("PyPack.sh", "PyPack.command"):
-        path = output / name
+
+    targets = [(output, "PyPack.sh"), (macos_output or output, "PyPack.command")]
+    for directory, name in targets:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
         path.write_text(script, encoding="utf-8", newline="\n")
         path.chmod(0o755)
 
 
-def build_windows(output):
-    if sys.platform != "win32":
-        raise RuntimeError("Build the Windows executable on Windows.")
+def build_linux_portable(output):
+    version = _read_version()
+    output.mkdir(parents=True, exist_ok=True)
+    archive_name = f"PyPack-{version}-linux-portable.tar.gz"
+    _clean_stale(output, "PyPack-*-linux-portable.tar.gz", archive_name)
+    prefix = f"PyPack-{version}-linux-portable"
+    readme = (
+        f"PyPack {version} — Portable Linux Edition\n\n"
+        "Run GUI: sh pypack-setup.sh\n"
+        "Run CLI: sh pypack-setup.sh search pandas\n\n"
+        "portable.txt keeps PyPack cache and logs inside ./PyPack-data/\n"
+    ).encode("utf-8")
+    portable_marker = b"PyPack portable mode marker. Remove this file to use XDG user directories.\n"
+    with tarfile.open(output / archive_name, "w:gz") as archive:
+        for rel in ("pypack_setup.py", "pypack-setup.sh", "assets/pypack-icon.png", "LICENSE", "VERSION"):
+            mode = 0o755 if rel.endswith(".sh") else 0o644
+            _tar_add_bytes(archive, f"{prefix}/{rel}", (ROOT / rel).read_bytes(), mode=mode)
+        _tar_add_bytes(archive, f"{prefix}/portable.txt", portable_marker, mode=0o644)
+        _tar_add_bytes(archive, f"{prefix}/README-Portable.txt", readme, mode=0o644)
+
+
+def build_macos_portable(output):
+    version = _read_version()
+    output.mkdir(parents=True, exist_ok=True)
+    archive_name = f"PyPack-{version}-macos-portable.zip"
+    _clean_stale(output, "PyPack-*-macos-portable.zip", archive_name)
+    readme = (
+        f"PyPack {version} — Portable macOS App\n\n"
+        "Drag PyPack.app anywhere (e.g. Applications or a USB drive) and double-click.\n"
+        "If macOS Gatekeeper warns on an unsigned app, Control-click -> Open.\n"
+        "Requires Python 3.10+ with tkinter (python.org installer or brew install python python-tk).\n"
+    ).encode("utf-8")
+    with zipfile.ZipFile(output / archive_name, "w", zipfile.ZIP_DEFLATED) as archive:
+        _zip_add_bytes(archive, "PyPack.app/Contents/Info.plist", _macos_info_plist(version))
+        _zip_add_bytes(archive, "PyPack.app/Contents/MacOS/PyPack", _macos_app_launcher(), mode=0o755)
+        _zip_add_bytes(archive, "PyPack.app/Contents/Resources/PyPack.icns",
+                       (ROOT / "assets/pypack.icns").read_bytes())
+        for rel in ("pypack_setup.py", "assets/pypack-icon.png", "LICENSE", "VERSION"):
+            _zip_add_bytes(archive, f"PyPack.app/Contents/Resources/app/{rel}",
+                           (ROOT / rel).read_bytes())
+        _zip_add_bytes(archive, "README-macOS.txt", readme)
+
+
+def _embedded_app_tar_b64():
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        for rel in ("pypack_setup.py", "pypack-setup.sh", "assets/pypack-icon.png", "LICENSE", "VERSION"):
+            mode = 0o755 if rel.endswith(".sh") else 0o644
+            _tar_add_bytes(archive, rel, (ROOT / rel).read_bytes(), mode=mode)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def build_linux_setup(output):
+    version = _read_version()
+    output.mkdir(parents=True, exist_ok=True)
+    name = f"PyPack-{version}-linux-setup.sh"
+    _clean_stale(output, "PyPack-*-linux-setup.sh", name)
+    payload_b64 = _embedded_app_tar_b64()
+    discovery = _posix_discovery()
+    script = f"""#!/bin/sh
+# PyPack {version} Linux per-user installer (also supports --uninstall).
+set -eu
+PREFIX="${{PREFIX:-$HOME/.local}}"
+UNINSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --uninstall) UNINSTALL=1 ;;
+        --prefix=*) PREFIX="${{arg#--prefix=}}" ;;
+        --help|-h)
+            echo "Usage: sh {name} [--prefix=DIR] [--uninstall]"
+            exit 0
+            ;;
+        *)
+            echo "[PyPack] Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+DATA_HOME="${{XDG_DATA_HOME:-$HOME/.local/share}}"
+APP_DIR="$DATA_HOME/pypack/app"
+BIN_PATH="$PREFIX/bin/pypack"
+ICON_PATH="$DATA_HOME/icons/hicolor/256x256/apps/pypack.png"
+DESKTOP_PATH="$DATA_HOME/applications/pypack.desktop"
+if [ "$UNINSTALL" -eq 1 ]; then
+    rm -rf "$APP_DIR" "$BIN_PATH" "$ICON_PATH" "$DESKTOP_PATH"
+    echo "[PyPack] Uninstalled."
+    exit 0
+fi
+""" + discovery + f"""if ! find_python; then
+    echo "[PyPack] Python 3.10+ is required. Install Python 3.10+ and python3-tk, then re-run." >&2
+    exit 1
+fi
+mkdir -p "$APP_DIR" "$PREFIX/bin" "$(dirname "$ICON_PATH")" "$(dirname "$DESKTOP_PATH")"
+"$PY" - "$APP_DIR" <<'PYPACK_INSTALL_TAR'
+import base64, io, sys, tarfile
+data = base64.b64decode("{payload_b64}")
+with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+    kw = {{"filter": "data"}} if hasattr(tarfile, "data_filter") else {{}}
+    tf.extractall(sys.argv[1], **kw)
+PYPACK_INSTALL_TAR
+cp "$APP_DIR/assets/pypack-icon.png" "$ICON_PATH"
+cat > "$BIN_PATH" <<EOF
+#!/bin/sh
+exec sh "$APP_DIR/pypack-setup.sh" "\\$@"
+EOF
+chmod +x "$BIN_PATH" "$APP_DIR/pypack-setup.sh"
+cat > "$DESKTOP_PATH" <<EOF
+[Desktop Entry]
+Type=Application
+Name=PyPack
+Comment=Compact Python package manager
+Exec=$BIN_PATH --gui
+Icon=pypack
+Terminal=false
+Categories=Development;Utility;
+EOF
+echo "[PyPack] Installed {version} to $APP_DIR"
+echo "[PyPack] Launcher: $BIN_PATH"
+echo "[PyPack] Desktop entry: $DESKTOP_PATH"
+"""
+    target = output / name
+    target.write_text(script, encoding="utf-8", newline="\n")
+    target.chmod(0o755)
+
+
+def build_macos_setup(output):
+    version = _read_version()
+    output.mkdir(parents=True, exist_ok=True)
+    name = f"PyPack-{version}-macos-setup.sh"
+    _clean_stale(output, "PyPack-*-macos-setup.sh", name)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        _tar_add_bytes(archive, "PyPack.app/Contents/Info.plist", _macos_info_plist(version))
+        _tar_add_bytes(archive, "PyPack.app/Contents/MacOS/PyPack", _macos_app_launcher(), mode=0o755)
+        _tar_add_bytes(archive, "PyPack.app/Contents/Resources/PyPack.icns",
+                       (ROOT / "assets/pypack.icns").read_bytes())
+        for rel in ("pypack_setup.py", "assets/pypack-icon.png", "LICENSE", "VERSION"):
+            _tar_add_bytes(archive, f"PyPack.app/Contents/Resources/app/{rel}",
+                           (ROOT / rel).read_bytes())
+    payload_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    discovery = _posix_discovery()
+    script = f"""#!/bin/sh
+# PyPack {version} macOS per-user installer (also supports --uninstall).
+set -eu
+APP_ROOT="${{APP_ROOT:-$HOME/Applications}}"
+BIN_DIR="${{BIN_DIR:-$HOME/.local/bin}}"
+UNINSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --uninstall) UNINSTALL=1 ;;
+        --help|-h)
+            echo "Usage: sh {name} [--uninstall]"
+            exit 0
+            ;;
+        *)
+            echo "[PyPack] Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+APP_PATH="$APP_ROOT/PyPack.app"
+BIN_PATH="$BIN_DIR/pypack"
+if [ "$UNINSTALL" -eq 1 ]; then
+    rm -rf "$APP_PATH" "$BIN_PATH"
+    echo "[PyPack] Uninstalled."
+    exit 0
+fi
+""" + discovery + f"""if ! find_python; then
+    echo "[PyPack] Python 3.10+ is required. Install Python from python.org or Homebrew, then re-run." >&2
+    exit 1
+fi
+mkdir -p "$APP_ROOT" "$BIN_DIR"
+rm -rf "$APP_PATH"
+"$PY" - "$APP_ROOT" <<'PYPACK_INSTALL_APP'
+import base64, io, sys, tarfile
+data = base64.b64decode("{payload_b64}")
+with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+    kw = {{"filter": "data"}} if hasattr(tarfile, "data_filter") else {{}}
+    tf.extractall(sys.argv[1], **kw)
+PYPACK_INSTALL_APP
+chmod +x "$APP_PATH/Contents/MacOS/PyPack"
+cat > "$BIN_PATH" <<EOF
+#!/bin/sh
+exec "$APP_PATH/Contents/MacOS/PyPack" "\\$@"
+EOF
+chmod +x "$BIN_PATH"
+echo "[PyPack] Installed {version} to $APP_PATH"
+echo "[PyPack] CLI launcher: $BIN_PATH"
+"""
+    target = output / name
+    target.write_text(script, encoding="utf-8", newline="\n")
+    target.chmod(0o755)
+
+
+def _find_iscc():
+    found = shutil.which("iscc")
+    if found:
+        return found
+    candidates = [
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _run_pyinstaller(mode, dist_dir, work_dir):
+    env = dict(os.environ, PYPACK_BUILD_MODE=mode)
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-        "--onefile", "--console", "--hide-console", "hide-early", "--noupx",
-        "--name", "PyPack", "--icon", str(ROOT / "assets/pypack.ico"),
-        "--hidden-import", "tkinter", "--hidden-import", "tkinter.ttk",
-        "--hidden-import", "tkinter.messagebox", "--hidden-import", "tkinter.filedialog",
-        "--add-data", f"{ROOT / 'assets/pypack-icon.png'}:assets",
-        "--add-data", f"{ROOT / 'pypack-bootstrap.ps1'}:.",
-        "--add-data", f"{ROOT / 'LICENSE'}:.",
-        "--add-data", f"{ROOT / 'VERSION'}:.",
-        "--distpath", str(output), "--workpath", str(ROOT / "build/pyinstaller"),
-        "--specpath", str(ROOT / "build"), str(ROOT / "pypack_setup.py")
-    ], cwd=ROOT, check=True)
+        "--distpath", str(dist_dir),
+        "--workpath", str(work_dir),
+        str(SPEC_FILE),
+    ], cwd=ROOT, env=env, check=True)
+
+
+def build_windows(portable_dir, setup_dir, build_installer=True):
+    if sys.platform != "win32":
+        raise RuntimeError("Build the Windows executable on Windows.")
+    version = _read_version()
+    portable_dir.mkdir(parents=True, exist_ok=True)
+    setup_dir.mkdir(parents=True, exist_ok=True)
+
+    exe_name = f"PyPack-{version}-win64-portable.exe"
+    zip_name = f"PyPack-{version}-win64-portable.zip"
+    setup_name = f"PyPack-{version}-win64-setup.exe"
+    _clean_stale(portable_dir, "PyPack-*-win64-portable.exe", exe_name)
+    _clean_stale(portable_dir, "PyPack-*-win64-portable.zip", zip_name)
+    _clean_stale(setup_dir, "PyPack-*-win64-setup.exe", setup_name)
+
+    # 1. Build lean --onedir bundle (used for fast portable ZIP + Inno Setup).
+    onedir_dist = ROOT / "build" / "pyinstaller-onedir"
+    _run_pyinstaller("onedir", onedir_dist, ROOT / "build" / "pyinstaller-onedir-work")
+    onedir_app = onedir_dist / "PyPack"
+
+    # Package fast-launch portable ZIP with portable.txt marker.
+    zip_root = f"PyPack-{version}-win64-portable"
+    portable_marker = b"PyPack portable mode marker. Cache and logs stay in ./PyPack-data/\r\n"
+    portable_readme = (
+        f"PyPack {version} - Fast Portable Windows Edition\r\n\r\n"
+        "Extract this folder anywhere and run PyPack.exe.\r\n"
+        "Because portable.txt is present, cache and logs stay in ./PyPack-data/\r\n"
+        "instead of %LOCALAPPDATA%\\PyPack.\r\n"
+    ).encode("utf-8")
+    with zipfile.ZipFile(portable_dir / zip_name, "w", zipfile.ZIP_DEFLATED) as archive:
+        for file_path in sorted(onedir_app.rglob("*")):
+            if file_path.is_file():
+                rel = file_path.relative_to(onedir_app).as_posix()
+                _zip_add_bytes(archive, f"{zip_root}/{rel}", file_path.read_bytes())
+        _zip_add_bytes(archive, f"{zip_root}/portable.txt", portable_marker)
+        _zip_add_bytes(archive, f"{zip_root}/README-Portable.txt", portable_readme)
+
+    # 2. Build Inno Setup installer from the --onedir output.
+    if build_installer:
+        iscc = _find_iscc()
+        if not iscc:
+            raise RuntimeError(
+                "Inno Setup compiler (ISCC.exe) not found. Install Inno Setup 6 "
+                "(winget install JRSoftware.InnoSetup) or pass --no-installer."
+            )
+        subprocess.run([
+            iscc,
+            f"/DAppVersion={version}",
+            f"/DSourceDir={onedir_app}",
+            f"/DOutputDir={setup_dir}",
+            str(ISS_FILE),
+        ], cwd=ROOT, check=True)
+
+    # 3. Build single-file portable executable.
+    onefile_dist = ROOT / "build" / "pyinstaller-onefile"
+    _run_pyinstaller("onefile", onefile_dist, ROOT / "build" / "pyinstaller-onefile-work")
+    shutil.copy2(onefile_dist / "PyPack.exe", portable_dir / exe_name)
+
+
+def copy_windows_setup_script(setup_dir):
+    setup_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PS_INSTALLER, setup_dir / "Install-PyPack.ps1")
 
 
 def build_source(output, allow_dirty=False):
     # Only version-controlled inputs belong in source downloads. The archive must
     # match the commit the release points at, so a dirty tree is refused by default.
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    version = _read_version()
+    output.mkdir(parents=True, exist_ok=True)
     if (ROOT / ".git").exists():
         if not allow_dirty:
             status = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, check=True,
@@ -91,56 +453,78 @@ def build_source(output, allow_dirty=False):
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise ValueError("Invalid source-file manifest.")
     names = sorted(set(name for name in names if name and name != "SOURCE_FILES.json"
-                       and not name.startswith(("releases/", "dist/", "build/", ".git/"))))
-    # The release uploads dist/*; a leftover ZIP from an older version would ship too.
-    for stale in output.glob("PyPack-*-source.zip"):
-        if stale.name != f"PyPack-{version}-source.zip":
-            stale.unlink()
+                       and not name.startswith(("Release/", "releases/", "dist/", "build/", ".git/"))))
+    archive_name = f"PyPack-{version}-source.zip"
+    _clean_stale(output, "PyPack-*-source.zip", archive_name)
 
-    def add(archive, name, data):
-        info = zipfile.ZipInfo(f"PyPack-{version}-source/{name}", (1980, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_DEFLATED
-        mode = 0o755 if name.endswith((".sh", ".command")) else 0o644
-        info.external_attr = (0o100000 | mode) << 16
-        archive.writestr(info, data)
-
-    with zipfile.ZipFile(output / f"PyPack-{version}-source.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(output / archive_name, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in names:
             path = ROOT / name
             if not path.resolve().is_relative_to(ROOT.resolve()) or "\\" in name:
                 raise ValueError(f"Source path escapes the project: {name}")
             if not path.is_file():
                 raise FileNotFoundError(f"Source file is missing: {name}")
-            add(archive, name, path.read_bytes())
-        add(archive, "SOURCE_FILES.json", (json.dumps(names, indent=2) + "\n").encode("utf-8"))
+            mode = 0o755 if name.endswith((".sh", ".command")) else 0o644
+            _zip_add_bytes(archive, f"PyPack-{version}-source/{name}", path.read_bytes(), mode=mode)
+        _zip_add_bytes(archive, f"PyPack-{version}-source/SOURCE_FILES.json",
+                       (json.dumps(names, indent=2) + "\n").encode("utf-8"))
 
 
 def write_checksums(output):
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    names = ("PyPack.exe", "PyPack.sh", "PyPack.command", f"PyPack-{version}-source.zip")
-    checksums = [f"{hashlib.sha256((output / name).read_bytes()).hexdigest()}  {name}"
-                 for name in names if (output / name).is_file()]
-    # LF only: this is written on Windows but verified by sha256sum on Linux,
-    # where a trailing CR becomes part of the filename and every check fails.
+    files = sorted(
+        (p for p in output.rglob("*") if p.is_file() and p.name != "SHA256SUMS.txt"),
+        key=lambda p: p.relative_to(output).as_posix(),
+    )
+    checksums = [
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(output).as_posix()}"
+        for path in files
+    ]
+    # LF only: this is written on Windows but verified by sha256sum on Linux.
     (output / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n",
                                            encoding="utf-8", newline="\n")
 
 
+def stage_flat(release_root, flat_dir):
+    """Copy all Release/ artifacts into a flat folder for GitHub Releases upload."""
+    if flat_dir.exists():
+        shutil.rmtree(flat_dir)
+    flat_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(release_root.rglob("*")):
+        if path.is_file() and path.name != "SHA256SUMS.txt":
+            shutil.copy2(path, flat_dir / path.name)
+    write_checksums(flat_dir)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--windows", action="store_true", help="also build the Windows executable")
+    parser.add_argument("--windows", action="store_true", help="also build Windows portable & setup executables")
+    parser.add_argument("--no-installer", action="store_true", help="skip Inno Setup installer during --windows")
     parser.add_argument("--allow-dirty", action="store_true",
                         help="build even with uncommitted changes (local iteration only)")
-    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--output", type=Path, default=ROOT / "Release")
+    parser.add_argument("--flat-dir", type=Path, default=None,
+                        help="optional flat copy of all built artifacts + SHA256SUMS.txt")
     args = parser.parse_args()
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    build_unix(output)
+    portable = output / "Portable"
+    setup = output / "Setup"
+    source = output / "Source"
+
+    build_unix(portable / "Linux", portable / "macOS")
+    build_linux_portable(portable / "Linux")
+    build_macos_portable(portable / "macOS")
+    build_linux_setup(setup / "Linux")
+    build_macos_setup(setup / "macOS")
+    copy_windows_setup_script(setup / "Windows")
+
     if args.windows:
-        build_windows(output)
-    build_source(output, allow_dirty=args.allow_dirty)
+        build_windows(portable / "Windows", setup / "Windows", build_installer=not args.no_installer)
+
+    build_source(source, allow_dirty=args.allow_dirty)
     write_checksums(output)
-    print(f"Built PyPack downloads in {output}")
+    if args.flat_dir is not None:
+        stage_flat(output, args.flat_dir.resolve())
+    print(f"Built PyPack Release artifacts in {output}")
 
 
 if __name__ == "__main__":
