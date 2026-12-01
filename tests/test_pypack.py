@@ -16,7 +16,7 @@ import pypack_setup as app
 class PyPackTests(unittest.TestCase):
     def setUp(self):
         self.state = patch.multiple(app, PYS="target-python", FROZEN=False,
-                                    _TARGET_INFO=None, _PIPVER=None,
+                                    _TARGET_INFO=None, _PIPVER=None, _INSTALLED_CACHE=None,
                                     _INDEX_NAMES=None, _POPULAR=None,
                                     _SCAN_SOURCE=None, _HAYSTACK=None, _OFFSETS=None,
                                     _BUCKET_SOURCE=None, _BUCKETS=None,
@@ -212,7 +212,9 @@ class PyPackTests(unittest.TestCase):
              patch.object(app.urlreq, "urlopen") as urlopen:
             urlopen.return_value.read.return_value = b"ok"
             self.assertTrue(app.has_net())
-        self.assertEqual(urlopen.call_args[0][0], "https://mirror.internal/pypi/simple/")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://mirror.internal/pypi/simple/")
+        self.assertEqual(req.get_method(), "HEAD")
 
     # --- uninstall and installed listing ---------------------------------
 
@@ -660,6 +662,91 @@ class PyPackTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertFalse(app.prepare_python(False))
         self.assertIn("PYPACK_PYTHON", output.getvalue())
+
+    def test_streaming_index_fetch_handles_chunk_boundaries(self):
+        import gzip as gzip_module
+        payload = json.dumps({"meta": {"api-version": "1.1"},
+                              "projects": [{"name": "alpha-pkg"}, {"name": "beta_pkg"}, {"name": "gamma"}]}).encode("utf-8")
+        stream = io.BytesIO(gzip_module.compress(payload))
+        stream.headers = {"Content-Encoding": "gzip", "ETag": '"v1"'}
+        with patch.object(app.urlreq, "urlopen", return_value=stream), \
+             patch.object(app, "_iter_response_chunks",
+                          return_value=[gzip_module.compress(payload)[:15], gzip_module.compress(payload)[15:]]):
+            result = app._fetch_index_names()
+        self.assertEqual(result, ["alpha-pkg", "beta_pkg", "gamma"])
+        self.assertEqual(app._LAST_INDEX_ETAG, '"v1"')
+
+    def test_etag_304_reuses_local_index_without_downloading(self):
+        self.cache.mkdir(parents=True)
+        path = self.cache / "pypi-index.txt"
+        path.write_text("alpha\r\nbeta\r\n", encoding="utf-8")
+        (self.cache / "pypi-index.etag").write_text('"etag-123"', encoding="utf-8")
+        old = time.time() - 20 * 86400
+        import os
+        os.utime(path, (old, old))
+        err = app.urlreq.HTTPError("https://pypi.org/simple/", 304, "Not Modified", {}, io.BytesIO())
+        self.addCleanup(err.close)
+        with patch.object(app.urlreq, "urlopen", side_effect=err):
+            names = app._pypi_names()
+        self.assertEqual(names, ["alpha", "beta"])
+        self.assertEqual(names.scan("ALPHA"), (["alpha"], [], []))
+
+    def test_flat_index_prefix_bucket_and_non_ascii_fallback(self):
+        idx = app._FlatIndex.from_names(["numpy", "numpix", "flask", "İnk"])
+        self.assertEqual(idx.prefix_bucket("nu"), ["numpy", "numpix"])
+        self.assertEqual(idx.scan("num"), ([], ["numpy", "numpix"], []))
+        self.assertEqual(idx.scan("ink"), ([], [], []))
+
+    def test_portable_mode_via_env_and_marker_file(self):
+        with patch.object(app, "app_dir", return_value=self.root / "app"):
+            (self.root / "app").mkdir()
+            with patch.dict(app.os.environ, {"PYPACK_PORTABLE": "1"}):
+                self.assertTrue(app.is_portable())
+                self.assertEqual(self.real_cache_dir(), self.root / "app" / "PyPack-data" / "cache")
+            with patch.dict(app.os.environ, {}, clear=True):
+                self.assertFalse(app.is_portable())
+                (self.root / "app" / "portable.txt").write_text("", encoding="utf-8")
+                self.assertTrue(app.is_portable())
+                self.assertEqual(self.real_log_dir(), self.root / "app" / "PyPack-data" / "logs")
+
+    def test_update_all_uses_outdated_json_and_skips_up_to_date(self):
+        outdated = json.dumps([
+            {"name": "pip", "version": "25.0", "latest_version": "26.0"},
+            {"name": "numpy", "version": "2.0", "latest_version": "2.1"},
+        ])
+        with patch.object(app, "ensure_essentials", return_value=True), \
+             patch.object(app, "check_dependencies", return_value=True), \
+             patch.object(app, "run", side_effect=[(True, outdated), (True, "")]) as run:
+            self.assertTrue(app.update_all(log=lambda _: None))
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[1][0][0][-1], "numpy")
+
+        with patch.object(app, "ensure_essentials", return_value=True), \
+             patch.object(app, "run", return_value=(True, "[]")) as run:
+            messages = []
+            self.assertTrue(app.update_all(log=messages.append))
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(any("already up to date" in m for m in messages))
+
+    def test_select_python_captures_pip_version_in_single_probe(self):
+        info = {"supported": True, "path": "chosen-python", "version": "3.12.0",
+                "pip": "25.3", "managed": False, "writable": True}
+        with patch.object(app, "run", return_value=(True, json.dumps(info))):
+            self.assertTrue(app.select_python("other-python"))
+        self.assertEqual(app.pip_ver(), "25.3")
+
+    def test_install_pkgs_batches_version_lookups(self):
+        with patch.object(app, "can_modify_environment", return_value=True), \
+             patch.object(app, "check_dependencies", return_value=True), \
+             patch.object(app, "run", side_effect=[
+                 (True, ""),
+                 (True, json.dumps({"alpha": "1.2.3", "beta": "4.5.6"})),
+             ]) as run:
+            messages = []
+            self.assertTrue(app.install_pkgs(["alpha", "beta"], log=messages.append))
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("Done: alpha 1.2.3", messages)
+        self.assertIn("Done: beta 4.5.6", messages)
 
 
 if __name__ == "__main__":
